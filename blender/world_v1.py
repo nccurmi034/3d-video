@@ -1,0 +1,210 @@
+from lib import *
+
+# ---------- procedural materials ----------
+def node_mat(name, build):
+    if name in bpy.data.materials: return bpy.data.materials[name]
+    m = bpy.data.materials.new(name); m.use_nodes = True
+    nt = m.node_tree
+    bsdf = nt.nodes["Principled BSDF"]
+    build(nt, bsdf)
+    return m
+
+def N(nt, t, **k):
+    n = nt.nodes.new(t)
+    for a, b in k.items(): setattr(n, a, b)
+    return n
+
+def ground_mat(name, c1, c2, rough=.95, scale=3.0, rock=None, snow=None):
+    def b(nt, bsdf):
+        tc = N(nt, 'ShaderNodeTexCoord')
+        no = N(nt, 'ShaderNodeTexNoise'); no.inputs['Scale'].default_value = scale; no.inputs['Detail'].default_value = 6
+        nt.links.new(tc.outputs['Object'], no.inputs['Vector'])
+        cr = N(nt, 'ShaderNodeValToRGB')
+        cr.color_ramp.elements[0].color = (*c1, 1); cr.color_ramp.elements[1].color = (*c2, 1)
+        nt.links.new(no.outputs['Fac'], cr.inputs['Fac'])
+        out = cr.outputs['Color']
+        if rock:
+            geo = N(nt, 'ShaderNodeNewGeometry'); sep = N(nt, 'ShaderNodeSeparateXYZ')
+            nt.links.new(geo.outputs['Normal'], sep.inputs[0])
+            mr = N(nt, 'ShaderNodeMapRange'); mr.inputs[1].default_value = .55; mr.inputs[2].default_value = .85
+            mr.inputs[3].default_value = 1.0; mr.inputs[4].default_value = 0.0
+            nt.links.new(sep.outputs['Z'], mr.inputs[0])
+            mx = N(nt, 'ShaderNodeMix', data_type='RGBA')
+            nt.links.new(mr.outputs[0], mx.inputs[0])
+            nt.links.new(out, mx.inputs[6]); mx.inputs[7].default_value = (*rock, 1)
+            nt.links.new(cr.outputs['Color'], mx.inputs[6])
+            out = mx.outputs[2]
+        nt.links.new(out, bsdf.inputs['Base Color'])
+        bsdf.inputs['Roughness'].default_value = rough
+    return node_mat(name, b)
+
+def building_mat(name, tint, win=(.15, .22, .3), glow=0.0, pitch_z=3.6, pitch_h=3.2):
+    def b(nt, bsdf):
+        tc = N(nt, 'ShaderNodeTexCoord'); sp = N(nt, 'ShaderNodeSeparateXYZ')
+        nt.links.new(tc.outputs['Object'], sp.inputs[0])
+        def M(op, a, b_=None):
+            n = N(nt, 'ShaderNodeMath', operation=op)
+            if isinstance(a, (int, float)): n.inputs[0].default_value = a
+            else: nt.links.new(a, n.inputs[0])
+            if b_ is not None:
+                if isinstance(b_, (int, float)): n.inputs[1].default_value = b_
+                else: nt.links.new(b_, n.inputs[1])
+            return n.outputs[0]
+        fz = M('LESS_THAN', M('PINGPONG', sp.outputs['Z'], pitch_z), pitch_z * .6)
+        hh = M('ADD', sp.outputs['X'], sp.outputs['Y'])
+        fh = M('LESS_THAN', M('PINGPONG', hh, pitch_h), pitch_h * .65)
+        w = M('MULTIPLY', fz, fh)
+        mx = N(nt, 'ShaderNodeMix', data_type='RGBA')
+        nt.links.new(w, mx.inputs[0]); mx.inputs[6].default_value = (*tint, 1); mx.inputs[7].default_value = (*win, 1)
+        nt.links.new(mx.outputs[2], bsdf.inputs['Base Color'])
+        bsdf.inputs['Roughness'].default_value = .25; bsdf.inputs['Metallic'].default_value = .2
+        if glow:
+            em = M('MULTIPLY', w, glow)
+            nt.links.new(mx.outputs[2], bsdf.inputs['Emission Color']); nt.links.new(em, bsdf.inputs['Emission Strength'])
+    return node_mat(name, b)
+
+# ---------- terrain ----------
+def terrain(name, x0, x1, y0, y1, step, hf, m, coll):
+    nx = int((x1 - x0) / step) + 1; ny = int((y1 - y0) / step) + 1
+    verts = [(x0 + i * step, y0 + j * step, hf(x0 + i * step, y0 + j * step)) for j in range(ny) for i in range(nx)]
+    faces = [(j * nx + i, j * nx + i + 1, (j + 1) * nx + i + 1, (j + 1) * nx + i) for j in range(ny - 1) for i in range(nx - 1)]
+    return from_data(name, verts, faces, [m], None, True, coll)
+
+def flat_corridor(h, half=7., blend=14., zc=-.5):
+    def f(x, y):
+        k = smoothstep((abs(y) - half) / blend)
+        return zc * (1 - k) + h(x, y) * k
+    return f
+
+# ---------- track ----------
+def track(x0, x1, coll, deck=False, poles=True, ground_z=-.5):
+    L = x1 - x0; cx = (x0 + x1) / 2
+    conc = mat("slab", (.5, .5, .52), .8)
+    steel = mat("rail", (.55, .55, .58), .3, 1.0)
+    box("slab", (L, 3.9, .32), (cx, 0, -.18), conc, coll=coll)
+    for sy in (-.7175, .7175): box("rail", (L, .07, .17), (cx, sy, -.085), steel, coll=coll)
+    fast = box("fastener", (.22, 1.9, .06), (x0, 0, -.02), mat("fast", (.1, .1, .12), .6), coll=coll)
+    md = fast.modifiers.new("a", 'ARRAY'); md.count = int(L / .65); md.use_relative_offset = False
+    md.use_constant_offset = True; md.constant_offset_displace = (.65, 0, 0)
+    if deck:
+        dk = mat("deck", (.55, .55, .56), .85)
+        box("deck", (L, 11.2, 1.5), (cx, 0, -1.15), dk, coll=coll)
+        for sy in (-5.4, 5.4): box("parapet", (L, .35, 1.1), (cx, sy, .1), dk, coll=coll)
+        pil = cyl("pillar", 1.5, 40, (x0 + 15, 0, -21), dk, coll=coll)
+        md = pil.modifiers.new("a", 'ARRAY'); md.count = int(L / 30) + 1; md.use_relative_offset = False
+        md.use_constant_offset = True; md.constant_offset_displace = (30, 0, 0)
+        box("cap", (L, 6, 1.2), (cx, 0, -2.2), dk, coll=coll)
+    if poles:
+        pm = mat("pole", (.35, .37, .4), .5, .8)
+        wire = mat("wire", (.05, .05, .05), .6)
+        p = box("pole", (.28, .28, 6.6), (x0 + 5, 3.9, 3.0), pm, coll=coll)
+        md = p.modifiers.new("a", 'ARRAY'); md.count = int(L / 50) + 1; md.use_relative_offset = False
+        md.use_constant_offset = True; md.constant_offset_displace = (50, 0, 0)
+        a = box("arm", (.18, 4.2, .18), (x0 + 5, 1.9, 5.7), pm, coll=coll)
+        md = a.modifiers.new("a", 'ARRAY'); md.count = int(L / 50) + 1; md.use_relative_offset = False
+        md.use_constant_offset = True; md.constant_offset_displace = (50, 0, 0)
+        box("contact", (L, .035, .035), (cx, 0, 5.0), wire, coll=coll)
+        box("messenger", (L, .03, .03), (cx, 0, 5.75), wire, coll=coll)
+        d = box("dropper", (.012, .012, .75), (x0 + 12, 0, 5.38), wire, coll=coll)
+        md = d.modifiers.new("a", 'ARRAY'); md.count = int(L / 8) + 1; md.use_relative_offset = False
+        md.use_constant_offset = True; md.constant_offset_displace = (8, 0, 0)
+
+# ---------- tunnel ----------
+def tunnel(x_portal, direction, coll, hill_mat, hill_h=26., depth=320., hill_w=70., lining=None, hb=-60.):
+    """direction=+1: tunnel body lies at x > x_portal (train enters).  -1: body at x < x_portal (train exits)."""
+    d = direction
+    lining = lining or mat("lining", (.42, .42, .44), .85)
+    conc = mat("portal_conc", (.62, .62, .6), .8)
+    # hill
+    hv = [(-d * 16, -hill_w, hb), (-d * 16, hill_w, hb), (d * depth, hill_w + 50, hb), (d * depth, -hill_w - 50, hb),
+          (-d * 8, -hill_w * .55, hill_h * 1.7), (-d * 8, hill_w * .55, hill_h * 1.7), (d * depth, hill_w * .6 + 40, hill_h * 1.6), (d * depth, -hill_w * .6 - 40, hill_h * 1.6)]
+    hf = [(0, 1, 2, 3), (4, 7, 6, 5), (0, 4, 5, 1), (1, 5, 6, 2), (2, 6, 7, 3), (3, 7, 4, 0)]
+    if d < 0: hf = [tuple(reversed(f)) for f in hf]
+    hill = from_data("hill", hv, hf, [hill_mat], None, False, coll)
+    hill.location = (x_portal, 0, 0)
+    ss = hill.modifiers.new("ss", 'SUBSURF'); ss.levels = 3; ss.render_levels = 3
+    tex = bpy.data.textures.get("hill_clouds") or bpy.data.textures.new("hill_clouds", 'CLOUDS'); tex.noise_scale = 40
+    dp = hill.modifiers.new("dp", 'DISPLACE'); dp.texture = tex; dp.strength = 9; dp.mid_level = .5
+    # cutter tube (arched)
+    seg = 28; R = 5.4; zc = 2.4
+    tv = []; tf = []
+    for k in range(2):
+        for i in range(seg + 1):
+            a = math.pi * i / seg
+            tv.append((k * d * (depth + 20) - d * 6 if k == 0 else d * (depth + 20), R * math.cos(a), zc + R * math.sin(a) * 1.0))
+    # build as extruded polygon: arch + floor
+    prof = [(R * math.cos(math.pi * i / seg), zc + R * math.sin(math.pi * i / seg)) for i in range(seg + 1)]
+    prof += [(-R, -1.0), (R, -1.0)]
+    n = len(prof)
+    v = [(d * (-8), y, z) for (y, z) in prof] + [(d * (depth + 30), y, z) for (y, z) in prof]
+    f = [(i, (i + 1) % n, n + (i + 1) % n, n + i) for i in range(n)]
+    f += [tuple(range(n)), tuple(range(n, 2 * n))]
+    cut = from_data("tunnel_cut", v, f, [lining], None, False, coll)
+    cut.location = (x_portal, 0, 0)
+    bm = hill.modifiers.new("cut", 'BOOLEAN'); bm.operation = 'DIFFERENCE'; bm.object = cut; bm.solver = 'EXACT'
+    cut.hide_render = True; cut.hide_viewport = True
+    # portal frame
+    fr = []
+    outer = [(9.5 * math.cos(math.pi * i / seg), zc + 9.5 * math.sin(math.pi * i / seg)) for i in range(seg + 1)] + [(-9.5, -1), (9.5, -1)]
+    nn = len(outer)
+    fv = [(d * -.2, y, z) for (y, z) in outer] + [(d * 2.0, y, z) for (y, z) in outer]
+    ff = [(i, (i + 1) % nn, nn + (i + 1) % nn, nn + i) for i in range(nn)] + [tuple(range(nn)), tuple(range(nn, 2 * nn))]
+    frame = from_data("portal_frame", fv, ff, [conc], None, False, coll)
+    frame.location = (x_portal, 0, 0)
+    cut2 = bpy.data.objects.new("cut2", cut.data); coll.objects.link(cut2); cut2.location = (x_portal, 0, 0)
+    cut2.hide_render = True; cut2.hide_viewport = True
+    bm2 = frame.modifiers.new("cut", 'BOOLEAN'); bm2.operation = 'DIFFERENCE'; bm2.object = cut2; bm2.solver = 'EXACT'
+    # interior: lining shell + ceiling lights + end wall
+    tin = []
+    iv = [(d * (-.0), y * .985, z * .985 - .0 + (0 if True else 0)) for (y, z) in prof]
+    L = depth
+    light = emission_mat("tunnel_light", (1.0, .85, .6), 10.0)
+    ls = box("tunnel_lights", (2.2, .25, .08), (x_portal + d * 8, 0, zc + R - .3), light, coll=coll)
+    md = ls.modifiers.new("a", 'ARRAY'); md.count = int(L / 9); md.use_relative_offset = False
+    md.use_constant_offset = True; md.constant_offset_displace = (d * 9, 0, 0)
+    for sy in (-1, 1):
+        sl = box("tunnel_side", (L, .1, .09), (x_portal + d * L / 2, sy * (R - .15), 1.4), emission_mat("tunnel_cyan", (.1, .6, 1.0), 2.5), coll=coll)
+    return hill, frame
+
+# ---------- trees ----------
+def tree_mesh(name, kind='conifer'):
+    verts = []; faces = []
+    def cone(z0, h, r, seg=7):
+        b = len(verts)
+        for i in range(seg):
+            a = 2 * math.pi * i / seg; verts.append((r * math.cos(a), r * math.sin(a), z0))
+        verts.append((0, 0, z0 + h))
+        for i in range(seg): faces.append((b + i, b + (i + 1) % seg, b + seg))
+        faces.append(tuple(b + i for i in reversed(range(seg))))
+    if kind == 'conifer':
+        for k in range(5): cone(1.2 + k * 2.1, 3.6, 2.6 - k * .4)
+    elif kind == 'cedar':  # tall slender
+        for k in range(7): cone(2.0 + k * 3.4, 6.0, 3.2 - k * .38)
+    elif kind == 'round':
+        for k, (zz, rr) in enumerate(((2.2, 2.4), (3.4, 2.0), (4.5, 1.2))): cone(zz, 2.6, rr, 8)
+    me = bpy.data.meshes.new(name); me.from_pydata(verts, [], faces); me.update()
+    for p in me.polygons: p.use_smooth = False
+    return me
+
+def scatter_trees(coll, kinds, n, region, hf, avoid, seed, mats, scale=(.8, 1.4)):
+    rng = random.Random(seed)
+    x0, x1, y0, y1 = region
+    trunk = cyl_mesh_cached("trunk")
+    placed = 0; tries = 0
+    meshes = [(tree_mesh(f"tree_{k}_{seed}", k)) for k in kinds]
+    for me in meshes:
+        me.materials.append(mats[0])
+    while placed < n and tries < n * 6:
+        tries += 1
+        x = rng.uniform(x0, x1); y = rng.uniform(y0, y1)
+        if avoid(x, y): continue
+        z = hf(x, y)
+        me = rng.choice(meshes)
+        o = bpy.data.objects.new("tree", me); coll.objects.link(o)
+        s = rng.uniform(*scale)
+        o.location = (x, y, z - .3); o.scale = (s, s, s * rng.uniform(.9, 1.3)); o.rotation_euler[2] = rng.uniform(0, 6.28)
+        placed += 1
+
+_cache = {}
+def cyl_mesh_cached(name):
+    return None
